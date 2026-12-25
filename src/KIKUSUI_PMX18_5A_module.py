@@ -76,6 +76,10 @@ class Application:
     def get_resources(self):
         return self.foundResources
 
+    def refresh_resources(self):
+        self.foundResources = self._list_resources()
+        return self.get_resources()
+
     def get_last_error(self):
         return self.res_text
     

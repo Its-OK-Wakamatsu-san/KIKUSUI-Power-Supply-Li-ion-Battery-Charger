@@ -129,7 +129,7 @@ class BatteryChargeWebAdapter:
             self.ps = KIKUSUI_PMX18_5A_module.Application()
         except Exception as exc:
             self.log(f'VISA initialization failed: {exc}')
-        self._discover_and_connect()
+        self._refresh_resources()
 
     def log(self, message):
         if message:
@@ -139,23 +139,57 @@ class BatteryChargeWebAdapter:
 
     def _discover_and_connect(self, resource=None):
         if self.ps is None:
+            self.log('VISA is not initialized.')
             return False
+        if not resource or resource == 'None':
+            self.log('Select a KIKUSUI resource before connecting.')
+            return False
+        if self.connected and resource == self.resource:
+            return True
+        if self.running or self.output_ready:
+            self.log('Turn charging and power output off before changing devices.')
+            return False
+
         try:
-            self.resources = list(self.ps.get_resources() or [])
-            selected = resource or (self.resources[0] if self.resources else None)
-            if not selected or selected == 'None':
-                self.log('No KIKUSUI resource was found.')
+            self._refresh_resources()
+            if resource not in self.resources:
+                self.log(f'Selected resource is no longer available: {resource}')
                 return False
-            ok, message = self.ps.Open(selected)
+
+            if self.connected:
+                self.ps.Close()
+                self.connected = False
+                self.resource = None
+                self.remote_enabled = False
+                self.output_ready = False
+
+            ok, message = self.ps.Open(resource)
             self.connected = bool(ok)
-            self.resource = selected if self.connected else None
+            self.resource = resource if self.connected else None
             self.log(message)
             if not self.connected:
+                self.ps.Close()
                 self.log('Power supply connection failed.')
             return self.connected
         except Exception as exc:
             self.log(f'Power supply connection check failed: {exc}')
             return False
+
+    def _refresh_resources(self):
+        self.resources = []
+        if self.ps is None:
+            return self.resources
+        try:
+            resources = self.ps.refresh_resources()
+            self.resources = [
+                resource for resource in (resources or [])
+                if resource and resource != 'None'
+            ]
+            if not self.resources:
+                self.log('No KIKUSUI resource was found.')
+        except Exception as exc:
+            self.log(f'VISA resource scan failed: {exc}')
+        return self.resources
 
     def _read_measurements(self):
         if not self.connected:
@@ -193,9 +227,15 @@ class BatteryChargeWebAdapter:
         elif self.current_requested < self.current_command:
             self.current_command = max(self.current_command - 0.01, self.current_requested)
 
+# 20261117_separate phase1 and phase2 voltage command 
         self.voltage_command = self.phase2_voltage + self.eps_v   # Slightly above the phase 2 voltage to ensure proper charging behavior
-        self._write(f'CURR {self.current_command:.3f}')
-        self._write(f'VOLT {self.voltage_command:.3f}')
+        if self.phase < 2:
+            #self.voltage_command = self.phase1_voltage + self.eps_v  # Slightly above the phase 1 voltage to ensure proper charging behavior
+            self._write(f'CURR {self.current_command:.3f}')
+            self._write(f'VOLT {self.voltage_command:.3f}')
+        else:
+            self._write(f'CURR {self.current_command:.3f}')
+            self._write(f'VOLT {self.voltage_command:.3f}')
 
     def _current_elapsed(self):
         if self.run_started_at is None:
@@ -319,6 +359,17 @@ class BatteryChargeWebAdapter:
                 if action == 'connect':
                     ok = self._discover_and_connect(data.get('resource'))
                     return {'ok': ok, 'message': 'Connected' if ok else 'Connection failed'}
+                if action == 'refresh_resources':
+                    if self.ps is None:
+                        return {'ok': False, 'message': 'VISA is not initialized.'}
+                    resources = self._refresh_resources()
+                    return {
+                        'ok': True,
+                        'message': (
+                            f'{len(resources)} VISA resource(s) found.'
+                            if resources else 'No VISA devices found.'
+                        ),
+                    }
                 if action == 'remote_on':
                     self._require_connection()
                     self._write('SYST:REMOTE')
